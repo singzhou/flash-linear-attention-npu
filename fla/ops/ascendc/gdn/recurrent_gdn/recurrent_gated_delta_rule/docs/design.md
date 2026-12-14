@@ -5,11 +5,11 @@
 ## 1. 目标
 
 接口契约见 [api.md](api.md)。将既有融合实现迁入 arch22，移除历史 A2/A3 kernel，
-保留两个 host ABI。该迁移不改变融合实现的计算、任务划分、地址规划和同步协议。
+保留两个 host ABI。本轮调整 A2/A3 的二维索引任务划分，保留融合计算、地址规划和同步协议。
 host 统一按融合契约校验 dtype 与属性，不再设置版本选择字段或隐藏属性。A2/A3 与 A5
 分别编译 arch22 和 arch35，各架构内部的两个 host ABI 进入同一实现。
 CPU 标杆独立实现递推及开关预处理，比较 out 和完整 State；保持原输入值域及 ATK 原生双标杆标准。
-性能采用 msprof `Task Duration(us)`，本次没有额外性能提升目标。
+本轮目标是缩短自适应校验中长短请求混排的执行时间，验证方法与边界见验证记录。
 
 ## 2. A2/A3 Stage 0–N 完整详设
 
@@ -20,15 +20,35 @@ kernel gate、beta sigmoid、negative eigenvalue 四个布尔参数。host 仅�
 `GET_TPL_TILING_KEY` 选择实例；beta sigmoid 关闭时将 negative eigenvalue 规范化为 false。
 因此 128 个注册模板中有 96 个可达 key，另外 32 个组合不由 host 选择。
 A2/A3 将四个布尔参数传入 arch22 模板，在 Stage 0 使用 `if constexpr` 选择归一化、
-门控和 beta 预处理。数学公式、dtype 舍入、UB 布局、任务划分和全部同步保持当前设计。
+门控和 beta 预处理。数学公式、dtype 舍入、UB 布局和同步保持不变。
 旧 fast-launch 的三个 dtype 参数调用使用全 false 的默认属性，保持原有非融合语义。
 每个可达 key 的输入、SDK 生成的数值 key 和实际 host 选择由专用 ATK 用例建立映射。
 
 令 B 为请求数，T 为总 token 数，HK/HV 为 QK/value head 数，K=V=128。
 任务域为 `[0,B*HV)`：`batch=task/HV`，`hv=task%HV`，`hk=hv/(HV/HK)`。
 所有计算均为 Vector，沿用既有 AIV-only 分核；不使用 Cube、L1、L0 或私有 GM workspace。
-host 按可用 AIV 数限制 blockDim，任务按连续区间均匀分配。
-例如 B=2、HK=2、HV=4 时共 8 个独立任务，每个任务独占一个请求和 value head。
+host 按可用 AIV 数限制 blockDim，保持原有 TilingKey、模板集合和 TilingData。每个任务独占
+一个请求和 value head，RunHead 内的所有 token 始终在同一 AIV 上依序执行。
+
+- 一维索引或每个 AIV 至多一个任务时，保留按任务数量均分的连续区间。
+- 对于恰好每个 block 两个头的情况，先以整数平均长度为界，将长行的任务从前向后
+  放置，其余行从后向前放置。block i 执行槽位 i 和 i + blockDim。前后两个游标最终
+  相遇，区间无重叠且覆盖全部任务。零长度行保留槽位但不进入 RunHead。
+- 其余二维索引场景使用按工作量累计的方案。每个 AIV 在设备侧以相同顺序遍历
+  (batch, hv)。设有效 token 数 N = T - lengths[0]。N 为 0 时跳过计算。
+  按 N / B 的整数部分选择每头启动成本 c。平均长度至少 2 时 c = 1，近似每个头读取
+  初始状态、准备窗口和回收事件的固定开销。平均长度小于 2 时 c = 0，避免少数长行
+  因配额偏大而集中到部分核。分配目标为 ceil((N + c × B) × HV / blockDim)。
+- 非空头按长度加 c 计入当前 block，达到或超过目标时，下一个头交给下一个 block，
+  计数归零。每个已封闭区间至少达到目标，实际总工作量不超过 (N + c × B) × HV，
+  因而不会产生越界的 block。目标按全部 B 行计算，空行不产生实际工作量，
+  也不读取 accepted 和 State 索引。行起始 token 随扫描递增。
+- 前序 block 的整行工作若达不到目标，直接跳过该行的逐头遍历。当前 block 完成后
+  提前退出扫描，所有路径回到同一个 ReleaseEvents。无需跨核同步、Host 回读或额外
+  workspace。图回放可以在保持张量形状不变的情况下更新输入长度。
+- 例如 B=32、HV=12、40 个 AIV 时，host 启动 39 个 block。长度为 [16,1,…,1] 时，
+  目标为 ceil(47 × 12 / 39) = 15，首行的 12 个头各分给一个 block。最忙的 block
+  从 160 次单头 token 更新降至 16 次。该计数只衡量递推工作量，不估算设备耗时。
 
 ### Stage 0：Vector，输入准备
 

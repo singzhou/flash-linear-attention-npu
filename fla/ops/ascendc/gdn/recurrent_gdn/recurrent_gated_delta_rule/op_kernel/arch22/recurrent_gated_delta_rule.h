@@ -118,6 +118,86 @@ public:
     {
         const uint64_t blocks = GetBlockNum();
         const uint64_t block = GetBlockIdx();
+        if (td_.checkpointWidth != 0 && td_.taskCount > blocks) {
+            ProcessCheckpoints(block, blocks);
+        } else {
+            ProcessUniform(block, blocks);
+        }
+        ReleaseEvents();
+    }
+
+private:
+    // Replay may change the row lengths. Derive the same greedy partition on
+    // each AIV from device metadata without a host read or a shared work queue.
+    __aicore__ inline void ProcessCheckpoints(uint64_t block, uint64_t blocks)
+    {
+        uint64_t start = static_cast<uint64_t>(lengths_.GetValue(0));
+        const uint64_t tokens = td_.totalTokens - start;
+        if (tokens == 0) {
+            return;
+        }
+        // Initial state and per-head setup cost about one extra token. For
+        // sparse batches keep the token-only budget so a lone long row still
+        // spreads across AIVs instead of fitting several heads per block.
+        const uint64_t setup = tokens / td_.batchSize >= 2 ? 1 : 0;
+        const uint64_t work = (tokens + setup * td_.batchSize) * td_.valueHeads;
+        const uint64_t target = (work - 1) / blocks + 1;
+        // With two tasks per AIV a greedy quota may pair two long heads.
+        // Reserve slots from opposite ends for rows above/below the mean.
+        const bool pair = td_.taskCount == 2 * blocks;
+        uint64_t front = 0;
+        uint64_t back = td_.taskCount;
+        uint64_t owner = 0;
+        uint64_t load = 0;
+        for (uint64_t batch = 0; batch < td_.batchSize; ++batch) {
+            const uint32_t length = static_cast<uint32_t>(lengths_.GetValue(batch + 1));
+            if (pair) {
+                const bool heavy = length > tokens / td_.batchSize;
+                const uint64_t first = heavy ? front : back - td_.valueHeads;
+                if (heavy) {
+                    front += td_.valueHeads;
+                } else {
+                    back -= td_.valueHeads;
+                }
+                if (length != 0) {
+                    for (uint64_t slot = block; slot < td_.taskCount; slot += blocks) {
+                        if (slot >= first && slot - first < td_.valueHeads) {
+                            RunHead(batch, slot - first, start, length);
+                        }
+                    }
+                    start += length;
+                }
+                continue;
+            }
+            if (length == 0) {
+                continue;
+            }
+            const uint64_t headWork = length + setup;
+            const uint64_t rowWork = headWork * td_.valueHeads;
+            if (owner < block && load + rowWork < target) {
+                load += rowWork;
+                start += length;
+                continue;
+            }
+            for (uint64_t head = 0; head < td_.valueHeads; ++head) {
+                if (owner == block) {
+                    RunHead(batch, head, start, length);
+                }
+                // A recurrence is indivisible: charge the whole head, then advance.
+                load += headWork;
+                if (load >= target) {
+                    if (++owner > block) {
+                        return;
+                    }
+                    load = 0;
+                }
+            }
+            start += length;
+        }
+    }
+
+    __aicore__ inline void ProcessUniform(uint64_t block, uint64_t blocks)
+    {
         const uint64_t quotient = td_.taskCount / blocks;
         const uint64_t remainder = td_.taskCount % blocks;
         const uint64_t begin = block * quotient + (block < remainder ? block : remainder);
@@ -131,10 +211,8 @@ public:
             for (uint64_t b = 0; b < batch; ++b) start += lengths_.GetValue(b + 1);
             RunHead(batch, head, start, static_cast<uint32_t>(length));
         }
-        ReleaseEvents();
     }
 
-private:
     __aicore__ inline void CopyInput(uint32_t bank, uint32_t input, uint64_t start,
                                      uint64_t head, uint32_t count)
     {
